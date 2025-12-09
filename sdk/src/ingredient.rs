@@ -852,6 +852,78 @@ impl Ingredient {
         serde_json::from_str(json).map_err(Error::JsonError)
     }
 
+    /// Creates an ingredient from a cached C2PA manifest store (.c2pa) without the original asset.
+    ///
+    /// This is intended for workflows where the original asset bytes are no longer
+    /// available, but the manifest store was previously extracted and cached (for
+    /// example from a [`Reader`]). The manifest store is parsed and validated using
+    /// the current global settings, and the resulting ingredient has:
+    ///
+    /// * `manifest_data` set to the provided bytes,
+    /// * `active_manifest` set to the store's provenance label, and
+    /// * `validation_results` populated from the store.
+    ///
+    /// Because the asset bytes are not available, any checks that require access
+    /// to the original asset (for example hard-binding verification) cannot be
+    /// performed by this helper. Callers can still set metadata fields like
+    /// `title`, `format`, and `instance_id` using the existing setters if needed.
+    ///
+    /// The input must be a C2PA manifest store in JUMBF format (`application/c2pa`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bytes do not contain a valid manifest store or if
+    /// the store does not contain a provenance claim.
+    ///
+    /// # Example
+    /// ```
+    /// # use c2pa::{Ingredient, Reader, Result};
+    /// # fn main() -> Result<()> {
+    /// let reader = Reader::from_file("photo.jpg")?;
+    ///
+    /// // Extract and cache the active manifest store bytes
+    /// if let Some(manifest) = reader.active_manifest() {
+    ///     let manifest_data = manifest.manifest_bytes().to_vec();
+    ///
+    ///     // Later: restore an Ingredient from the cached manifest bytes
+    ///     let ingredient = Ingredient::from_manifest_data(manifest_data)?;
+    ///     // manifest_builder.add_ingredient(ingredient);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn from_manifest_data<M>(manifest_data: M) -> Result<Self>
+    where
+        M: Into<Vec<u8>>,
+    {
+        let manifest_bytes = manifest_data.into();
+
+        let settings = crate::settings::get_settings().unwrap_or_default();
+        let mut validation_log = StatusTracker::default();
+
+        // Parse and validate the manifest store
+        let store =
+            Store::from_jumbf_with_settings(&manifest_bytes, &mut validation_log, &settings)?;
+
+        // Get the active manifest label (provenance claim)
+        let active_label = store
+            .provenance_label()
+            .ok_or_else(|| Error::ClaimMissing {
+                label: "provenance label".to_string(),
+            })?;
+
+        // Build validation results for the manifest store
+        let validation_results = ValidationResults::from_store(&store, &validation_log);
+
+        // Create a minimal ingredient referencing the cached manifest data
+        let mut ingredient = Self::default();
+        ingredient.set_manifest_data(manifest_bytes)?;
+        ingredient.set_active_manifest(active_label);
+        ingredient.validation_results = Some(validation_results);
+
+        Ok(ingredient)
+    }
+
     /// Adds a stream to an ingredient.
     ///
     /// This allows you to predefine fields before adding the stream.
