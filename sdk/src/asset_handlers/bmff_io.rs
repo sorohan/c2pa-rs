@@ -52,6 +52,9 @@ const HEADER_SIZE_LARGE: u64 = 16; // 4 byte type + 4 byte size + 8 byte large s
 const C2PA_UUID: [u8; 16] = [
     0xd8, 0xfe, 0xc3, 0xd6, 0x1b, 0x0e, 0x48, 0x3c, 0x92, 0x97, 0x58, 0x28, 0x87, 0x7e, 0xc4, 0x81,
 ];
+const SENSITIVITY_LABEL_UUID: [u8; 16] = [
+    0x4d, 0x49, 0x50, 0x53, 0xfc, 0xf6, 0x44, 0xba, 0xa3, 0x7a, 0x29, 0xb1, 0xd8, 0xe4, 0x96, 0x4f,
+];
 const XMP_UUID: [u8; 16] = [
     0xbe, 0x7a, 0xcf, 0xcb, 0x97, 0xa9, 0x42, 0xe8, 0x9c, 0x71, 0x99, 0x94, 0x91, 0xe3, 0xaf, 0xac,
 ];
@@ -1553,6 +1556,21 @@ fn get_uuid_token(
     Err(Error::NotFound)
 }
 
+fn new_c2pa_box_offset(bmff_tree: &Arena<BoxInfo>, root_token: &Token, ftyp_info: &BoxInfo) -> u64 {
+    let ftyp_end = ftyp_info.offset + ftyp_info.size;
+
+    root_token
+        .children(bmff_tree)
+        .find(|box_info| {
+            box_info.data.offset == ftyp_end
+                && box_info.data.box_type == BoxType::UuidBox
+                && box_info.data.user_type.as_deref() == Some(&SENSITIVITY_LABEL_UUID)
+        })
+        .map_or(ftyp_end, |box_info| {
+            box_info.data.offset + box_info.data.size
+        })
+}
+
 #[allow(dead_code)]
 pub(crate) struct C2PABmffBoxes {
     pub manifest_bytes: Option<Vec<u8>>,
@@ -2018,8 +2036,6 @@ impl CAIWriter for BmffIO {
         // start after ftyp
         let ftyp_token = bmff_map.get("/ftyp").ok_or(Error::UnsupportedType)?; // todo check ftyps to make sure we support any special format requirements
         let ftyp_info = &bmff_tree[ftyp_token[0]].data;
-        let ftyp_offset = ftyp_info.offset;
-        let ftyp_size = ftyp_info.size;
 
         // get position to insert c2pa primary manifest store
         let (c2pa_start, c2pa_length) = match get_uuid_token(
@@ -2034,7 +2050,10 @@ impl CAIWriter for BmffIO {
 
                 (uuid_info.offset, Some(uuid_info.size))
             }
-            Err(Error::NotFound) => ((ftyp_offset + ftyp_size), None),
+            Err(Error::NotFound) => (
+                new_c2pa_box_offset(&bmff_tree, &root_token, ftyp_info),
+                None,
+            ),
             Err(e) => return Err(e),
         };
 
@@ -2785,6 +2804,164 @@ pub mod tests {
         io_utils::tempdirectory,
         test::{fixture_path, temp_dir_path},
     };
+
+    fn make_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(HEADER_SIZE as usize + payload.len()).unwrap();
+        let mut box_bytes = Vec::with_capacity(size as usize);
+        box_bytes.extend_from_slice(&size.to_be_bytes());
+        box_bytes.extend_from_slice(box_type);
+        box_bytes.extend_from_slice(payload);
+        box_bytes
+    }
+
+    fn make_ftyp_box() -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"isom");
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        make_box(b"ftyp", &payload)
+    }
+
+    fn make_uuid_box(uuid: &[u8; 16], payload: &[u8]) -> Vec<u8> {
+        let mut uuid_payload = uuid.to_vec();
+        uuid_payload.extend_from_slice(payload);
+        make_box(b"uuid", &uuid_payload)
+    }
+
+    fn make_c2pa_box(store_bytes: &[u8]) -> Vec<u8> {
+        let mut c2pa_box = Vec::new();
+        write_c2pa_box(&mut c2pa_box, store_bytes, MANIFEST, &[], 0).unwrap();
+        c2pa_box
+    }
+
+    fn write_test_cai(input: Vec<u8>, store_bytes: &[u8]) -> Result<Vec<u8>> {
+        let mut input_stream = Cursor::new(input);
+        let mut output_stream = Cursor::new(Vec::new());
+        BmffIO::new("mp4").write_cai(&mut input_stream, &mut output_stream, store_bytes)?;
+        Ok(output_stream.into_inner())
+    }
+
+    fn top_level_boxes(bytes: &[u8]) -> Result<Vec<(BoxType, Option<Vec<u8>>)>> {
+        let size = bytes.len() as u64;
+        let mut reader = Cursor::new(bytes);
+        let ftyp = read_ftyp_box(&mut reader)?;
+        reader.rewind()?;
+
+        let root_box = BoxInfo {
+            path: "".to_string(),
+            offset: 0,
+            size,
+            box_type: BoxType::Empty,
+            parent: None,
+            user_type: None,
+            version: None,
+            flags: None,
+        };
+        let (mut bmff_tree, root_token) = Arena::with_data(root_box);
+        let mut bmff_map = HashMap::new();
+        let mut recursion_level = 0;
+        build_bmff_tree(
+            &mut reader,
+            size,
+            &mut bmff_tree,
+            &root_token,
+            &mut bmff_map,
+            &mut recursion_level,
+            &ftyp,
+        )?;
+
+        Ok(root_token
+            .children(&bmff_tree)
+            .map(|box_info| (box_info.data.box_type, box_info.data.user_type.clone()))
+            .collect())
+    }
+
+    #[test]
+    fn test_new_c2pa_box_follows_ftyp_without_sensitivity_label() {
+        let ftyp = make_ftyp_box();
+        let free = make_box(b"free", &[]);
+        let output = write_test_cai([ftyp, free].concat(), b"new manifest").unwrap();
+        let boxes = top_level_boxes(&output).unwrap();
+
+        assert_eq!(boxes[0], (BoxType::FtypBox, None));
+        assert_eq!(boxes[1], (BoxType::UuidBox, Some(C2PA_UUID.to_vec())));
+        assert_eq!(boxes[2], (BoxType::FreeBox, None));
+    }
+
+    #[test]
+    fn test_new_c2pa_box_follows_sensitivity_label() {
+        let ftyp = make_ftyp_box();
+        let sensitivity_label = make_uuid_box(
+            &SENSITIVITY_LABEL_UUID,
+            br#"<?xml version="1.0"?><Label />"#,
+        );
+        let free = make_box(b"free", &[]);
+        let output = write_test_cai(
+            [ftyp.clone(), sensitivity_label.clone(), free].concat(),
+            b"new manifest",
+        )
+        .unwrap();
+        let boxes = top_level_boxes(&output).unwrap();
+
+        assert_eq!(boxes[0], (BoxType::FtypBox, None));
+        assert_eq!(
+            boxes[1],
+            (BoxType::UuidBox, Some(SENSITIVITY_LABEL_UUID.to_vec()))
+        );
+        assert_eq!(boxes[2], (BoxType::UuidBox, Some(C2PA_UUID.to_vec())));
+        assert_eq!(
+            &output[ftyp.len()..ftyp.len() + sensitivity_label.len()],
+            sensitivity_label
+        );
+    }
+
+    #[test]
+    fn test_new_c2pa_box_does_not_skip_unrelated_uuid() {
+        let unrelated_uuid = [0x11; 16];
+        let ftyp = make_ftyp_box();
+        let unrelated = make_uuid_box(&unrelated_uuid, b"unrelated");
+        let free = make_box(b"free", &[]);
+        let output = write_test_cai([ftyp, unrelated, free].concat(), b"new manifest").unwrap();
+        let boxes = top_level_boxes(&output).unwrap();
+
+        assert_eq!(boxes[0], (BoxType::FtypBox, None));
+        assert_eq!(boxes[1], (BoxType::UuidBox, Some(C2PA_UUID.to_vec())));
+        assert_eq!(boxes[2], (BoxType::UuidBox, Some(unrelated_uuid.to_vec())));
+    }
+
+    #[test]
+    fn test_existing_c2pa_box_keeps_its_position() {
+        let ftyp = make_ftyp_box();
+        let c2pa = make_c2pa_box(b"old manifest");
+        let sensitivity_label = make_uuid_box(&SENSITIVITY_LABEL_UUID, b"<Label />");
+        let free = make_box(b"free", &[]);
+        let output = write_test_cai(
+            [ftyp, c2pa, sensitivity_label, free].concat(),
+            b"new manifest",
+        )
+        .unwrap();
+        let boxes = top_level_boxes(&output).unwrap();
+
+        assert_eq!(boxes[0], (BoxType::FtypBox, None));
+        assert_eq!(boxes[1], (BoxType::UuidBox, Some(C2PA_UUID.to_vec())));
+        assert_eq!(
+            boxes[2],
+            (BoxType::UuidBox, Some(SENSITIVITY_LABEL_UUID.to_vec()))
+        );
+    }
+
+    #[test]
+    fn test_malformed_sensitivity_label_box_size_is_rejected() {
+        let ftyp = make_ftyp_box();
+        let mut malformed_sensitivity_label = make_uuid_box(&SENSITIVITY_LABEL_UUID, &[]);
+        malformed_sensitivity_label[0..4].copy_from_slice(&40u32.to_be_bytes());
+
+        let result = write_test_cai(
+            [ftyp, malformed_sensitivity_label].concat(),
+            b"new manifest",
+        );
+
+        assert!(matches!(result, Err(Error::InvalidAsset(_))));
+    }
 
     #[test]
     fn test_read_deep_nesting() {
