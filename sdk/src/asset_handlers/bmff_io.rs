@@ -49,10 +49,10 @@ const MAX_BOX_DEPTH: usize = 32; // reasonable BMFF box depth, to prevent stack 
 const HEADER_SIZE: u64 = 8; // 4 byte type + 4 byte size
 const HEADER_SIZE_LARGE: u64 = 16; // 4 byte type + 4 byte size + 8 byte large size
 
-const C2PA_UUID: [u8; 16] = [
+pub(crate) const C2PA_UUID: [u8; 16] = [
     0xd8, 0xfe, 0xc3, 0xd6, 0x1b, 0x0e, 0x48, 0x3c, 0x92, 0x97, 0x58, 0x28, 0x87, 0x7e, 0xc4, 0x81,
 ];
-const SENSITIVITY_LABEL_UUID: [u8; 16] = [
+pub(crate) const SENSITIVITY_LABEL_UUID: [u8; 16] = [
     0x4d, 0x49, 0x50, 0x53, 0xfc, 0xf6, 0x44, 0xba, 0xa3, 0x7a, 0x29, 0xb1, 0xd8, 0xe4, 0x96, 0x4f,
 ];
 const XMP_UUID: [u8; 16] = [

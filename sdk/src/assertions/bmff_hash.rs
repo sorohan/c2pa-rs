@@ -35,7 +35,8 @@ use crate::{
     assertion::{Assertion, AssertionBase, AssertionCbor},
     assertions::labels,
     asset_handlers::bmff_io::{
-        bmff_to_jumbf_exclusions, read_bmff_c2pa_boxes, BoxInfoLite, C2PABmffBoxes,
+        bmff_to_jumbf_exclusions, read_bmff_c2pa_boxes, BoxInfoLite, C2PABmffBoxes, C2PA_UUID,
+        SENSITIVITY_LABEL_UUID,
     },
     asset_io::CAIRead,
     cbor_types::UriT,
@@ -605,23 +606,18 @@ impl BmffHash {
     pub fn set_default_exclusions(&mut self) -> &[ExclusionsMap] {
         let exclusions = &mut self.exclusions;
 
-        let cp2a_id: [u8; 16] = [
-            216, 254, 195, 214, 27, 14, 72, 60, 146, 151, 88, 40, 135, 126, 196, 129,
-        ];
-
-        // jumbf exclusion
-        if !exclusions.iter().any(|e| match &e.data {
-            Some(d) => d.iter().any(|data_map| data_map.value == cp2a_id.to_vec()),
-            None => false,
-        }) {
-            let mut uuid = ExclusionsMap::new("/uuid".to_owned());
-            let data = DataMap {
-                offset: 8,
-                value: cp2a_id.to_vec(), // C2PA identifier
-            };
-            let data_vec = vec![data];
-            uuid.data = Some(data_vec);
-            exclusions.push(uuid);
+        for uuid in [C2PA_UUID, SENSITIVITY_LABEL_UUID] {
+            if !exclusions.iter().any(|e| match &e.data {
+                Some(d) => d.iter().any(|data_map| data_map.value == uuid),
+                None => false,
+            }) {
+                let mut exclusion = ExclusionsMap::new("/uuid".to_owned());
+                exclusion.data = Some(vec![DataMap {
+                    offset: 8,
+                    value: uuid.to_vec(),
+                }]);
+                exclusions.push(exclusion);
+            }
         }
 
         // /ftyp exclusion
@@ -2207,6 +2203,96 @@ impl AssertionBase for BmffHash {
         bmff_hash.set_bmff_version(assertion.get_ver());
 
         Ok(bmff_hash)
+    }
+}
+
+#[cfg(test)]
+mod default_exclusion_tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn make_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut box_bytes = Vec::with_capacity(8 + payload.len());
+        box_bytes.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        box_bytes.extend_from_slice(box_type);
+        box_bytes.extend_from_slice(payload);
+        box_bytes
+    }
+
+    fn make_sensitivity_label_mp4(label_payload: &[u8], media_payload: &[u8]) -> Vec<u8> {
+        let mut ftyp_payload = b"isom".to_vec();
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut uuid_payload = SENSITIVITY_LABEL_UUID.to_vec();
+        uuid_payload.extend_from_slice(label_payload);
+
+        [
+            make_box(b"ftyp", &ftyp_payload),
+            make_box(b"uuid", &uuid_payload),
+            make_box(b"mdat", media_payload),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn default_exclusions_include_c2pa_and_sensitivity_label_uuid_boxes() {
+        let mut bmff_hash = BmffHash::new("test", "sha256", None);
+
+        let exclusions = bmff_hash.set_default_exclusions();
+
+        for uuid in [C2PA_UUID, SENSITIVITY_LABEL_UUID] {
+            assert!(exclusions.iter().any(|exclusion| {
+                exclusion.xpath == "/uuid"
+                    && exclusion.data.as_ref().is_some_and(|data| {
+                        data.iter()
+                            .any(|data_map| data_map.offset == 8 && data_map.value == uuid)
+                    })
+            }));
+        }
+    }
+
+    #[test]
+    fn default_exclusions_do_not_duplicate_uuid_boxes() {
+        let mut bmff_hash = BmffHash::new("test", "sha256", None);
+
+        bmff_hash.set_default_exclusions();
+        bmff_hash.set_default_exclusions();
+
+        for uuid in [C2PA_UUID, SENSITIVITY_LABEL_UUID] {
+            assert_eq!(
+                bmff_hash
+                    .exclusions()
+                    .iter()
+                    .filter(|exclusion| {
+                        exclusion
+                            .data
+                            .as_ref()
+                            .is_some_and(|data| data.iter().any(|data_map| data_map.value == uuid))
+                    })
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn sensitivity_label_payload_changes_do_not_invalidate_the_bmff_hash() {
+        let original = make_sensitivity_label_mp4(b"label-a", b"media");
+        let changed_label = make_sensitivity_label_mp4(b"label-b", b"media");
+        let changed_media = make_sensitivity_label_mp4(b"label-a", b"other");
+        let mut bmff_hash = BmffHash::new("test", "sha256", None);
+        bmff_hash.set_default_exclusions();
+        bmff_hash
+            .gen_hash_from_stream(&mut Cursor::new(original))
+            .expect("generate BMFF hash");
+
+        bmff_hash
+            .verify_stream_hash(&mut Cursor::new(changed_label), None)
+            .expect("sensitivity label payload should be excluded");
+        assert!(bmff_hash
+            .verify_stream_hash(&mut Cursor::new(changed_media), None)
+            .is_err());
     }
 }
 
